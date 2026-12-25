@@ -111,10 +111,30 @@ on:
         type: string
         default: 'redo'
       registry:
-        description: 'Target container registry: ghcr or dockerhub'
+        description: 'Target container registry: ghcr, dockerhub or ecr'
         required: false
         type: string
         default: 'ghcr'
+      ecr_registry:
+        description: 'AWS ECR registry hostname when registry is ecr'
+        required: false
+        type: string
+        default: ''
+      aws_region:
+        description: 'AWS region of the private ECR registry'
+        required: false
+        type: string
+        default: ''
+      aws_publish_role_arn:
+        description: 'OIDC role for publishing from trusted branches and tags'
+        required: false
+        type: string
+        default: ''
+      aws_pull_role_arn:
+        description: 'Read-only OIDC role for ECR build dependencies on validation runs'
+        required: false
+        type: string
+        default: ''
       cache:
         description: 'Enable kaniko layer caching'
         required: false
@@ -281,6 +301,40 @@ jobs:
             > "${DOCKER_CFG_DIR}/config.json"
           echo "DOCKER_CFG_DIR=${DOCKER_CFG_DIR}" >> $GITHUB_ENV
 
+      - name: Validate ECR configuration
+        if: inputs.registry == 'ecr'
+        env:
+          REGISTRY: ${{ inputs.ecr_registry }}
+          REGION: ${{ inputs.aws_region }}
+          PUBLISH_ROLE: ${{ inputs.aws_publish_role_arn }}
+          PULL_ROLE: ${{ inputs.aws_pull_role_arn }}
+          REPOSITORY: ${{ inputs.container_repository }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          test -n "$REGISTRY" && test -n "$REGION" && test -n "$REPOSITORY"
+          if [ "$PUBLISH" = true ]; then test -n "$PUBLISH_ROLE"; else test -n "$PULL_ROLE"; fi
+
+      - name: Authenticate to AWS ECR
+        if: inputs.registry == 'ecr'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && inputs.aws_publish_role_arn || inputs.aws_pull_role_arn }}
+
+      - name: Configure Docker Auth (ECR)
+        if: inputs.registry == 'ecr'
+        env:
+          REGISTRY: ${{ inputs.ecr_registry }}
+        run: |
+          DOCKER_CFG_DIR="${RUNNER_TEMP}/.docker"
+          mkdir -p "$DOCKER_CFG_DIR"
+          chmod 700 "$DOCKER_CFG_DIR"
+          AUTH=$(printf 'AWS:%s' "$(aws ecr get-login-password)" | base64 -w 0)
+          jq -n --arg registry "$REGISTRY" --arg auth "$AUTH" '{auths: {($registry): {auth: $auth}}}' > "$DOCKER_CFG_DIR/config.json"
+          chmod 600 "$DOCKER_CFG_DIR/config.json"
+          echo "DOCKER_CFG_DIR=$DOCKER_CFG_DIR" >> "$GITHUB_ENV"
+
+      # --- 2️⃣.5 Inject private registry auth (Harbor, jFrog, Nexus, etc.) ---
       - name: Configure Private Registry Auth
         if: inputs.private_registry != ''
         env:
@@ -337,7 +391,9 @@ jobs:
       # --- Registry + Cache URL ---
       - name: Set Registry and Cache URL
         run: |
-          if [ "${{ inputs.registry }}" == "ghcr" ]; then
+          if [ "${{ inputs.registry }}" == "ecr" ]; then
+            REGISTRY_URL="${{ inputs.ecr_registry }}"
+          elif [ "${{ inputs.registry }}" == "ghcr" ]; then
             REGISTRY_URL="ghcr.io"
           else
             REGISTRY_URL="docker.io"
@@ -374,8 +430,15 @@ jobs:
 
           # extra_registry：同一顆 image 再推一份到叢集內 registry，節點經 mirror 拉時不必連外（ghcr 的 CDN 連線會被 reset）
           EXTRA_DEST=""
-          if [ -n "${{ inputs.extra_registry }}" ]; then
+          if [ "${{ inputs.registry }}" != "ecr" ] && [ -n "${{ inputs.extra_registry }}" ]; then
             EXTRA_DEST="--destination ${{ inputs.extra_registry }}/${{ inputs.container_repository }}:${VERSION}"
+          fi
+
+          PUSH_ARGS="--destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION}"
+          if [ "${{ inputs.registry }}" = "ecr" ] && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}" != "true" ]; then
+            PUSH_ARGS="--no-push --no-push-cache"
+            EXTRA_DEST=""
+            CACHE_ARGS=""
           fi
 
           docker run --network=host \
@@ -384,7 +447,7 @@ jobs:
             ${{ inputs.kaniko_image }} \
             --context /workspace \
             --dockerfile /workspace/${{ inputs.dockerfile_path }} \
-            --destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION} \
+            ${PUSH_ARGS} \
             ${EXTRA_DEST} \
             --snapshot-mode=${{ inputs.snapshot_mode }} \
             --build-arg BUILD_COMMIT_SHA=${GITHUB_SHA::8} \
