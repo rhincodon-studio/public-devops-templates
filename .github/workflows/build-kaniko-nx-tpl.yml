@@ -268,7 +268,7 @@ jobs:
           PUBLISH_ROLE: ${{ inputs.aws_publish_role_arn }}
           PULL_ROLE: ${{ inputs.aws_pull_role_arn }}
           REPOSITORY: ${{ inputs.container_repository }}
-          PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
         run: |
           test -n "$REGISTRY" && test -n "$REGION" && test -n "$REPOSITORY"
           if [ "$PUBLISH" = true ]; then test -n "$PUBLISH_ROLE"; else test -n "$PULL_ROLE"; fi
@@ -278,7 +278,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-region: ${{ inputs.aws_region }}
-          role-to-assume: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && inputs.aws_publish_role_arn || inputs.aws_pull_role_arn }}
+          role-to-assume: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && inputs.aws_publish_role_arn || inputs.aws_pull_role_arn }}
 
       - name: Configure Docker Auth (ECR)
         if: inputs.registry == 'ecr'
@@ -395,7 +395,7 @@ jobs:
           fi
 
           PUSH_ARGS="--destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION}"
-          if [ "${{ inputs.registry }}" = "ecr" ] && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}" != "true" ]; then
+          if [ "${{ inputs.registry }}" = "ecr" ] && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}" != "true" ]; then
             PUSH_ARGS="--no-push --no-push-cache"
             EXTRA_DEST=""
             CACHE_ARGS=""
