@@ -441,10 +441,18 @@ jobs:
             CACHE_ARGS=""
           fi
 
-          docker run --network=host \
+          KANIKO_EXECUTOR="${{ inputs.kaniko_image }}"
+          DOCKER_ARGS=()
+          if [ "${{ inputs.registry }}" = ecr ]; then
+            DOCKER_ARGS=(--config "$DOCKER_CFG_DIR")
+            if [ "$KANIKO_EXECUTOR" = 'ghcr.registry.typus.studio/rhincodon-studio/kaniko-executor:v1.23.0-debug' ]; then
+              KANIKO_EXECUTOR="${{ inputs.ecr_registry }}/images/kaniko-executor:v1.23.0-debug@sha256:9eb8f2aff512f360d2775c80de462bf9d49599f0749f745af8f5af5f480cb4b9"
+            fi
+          fi
+          docker "${DOCKER_ARGS[@]}" run --network=host \
             -v "$(pwd)":/workspace \
             -v "${DOCKER_CFG_DIR}":/kaniko/.docker:ro \
-            ${{ inputs.kaniko_image }} \
+            "$KANIKO_EXECUTOR" \
             --context /workspace \
             --dockerfile /workspace/${{ inputs.dockerfile_path }} \
             ${PUSH_ARGS} \
