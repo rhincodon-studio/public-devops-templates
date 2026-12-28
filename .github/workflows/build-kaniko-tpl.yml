@@ -86,10 +86,15 @@ on:
         required: true
         type: string
       registry:
-        description: 'Target container registry: dockerhub, ghcr or ecr'
+        description: 'Target container registry: harbor (on-prem default), ecr (cloud sites), dockerhub or ghcr'
         required: false
         type: string
         default: 'dockerhub'
+      push_harbor:
+        description: 'With registry ecr: also push the same image to the on-prem Harbor (images used by both cloud and on-prem). Needs an ARC runner.'
+        required: false
+        type: boolean
+        default: false
       ecr_registry:
         description: 'AWS ECR registry hostname when registry is ecr'
         required: false
@@ -166,6 +171,10 @@ on:
         type: string
         default: 'false'
     secrets:
+      HARBOR_USERNAME:
+        required: false
+      HARBOR_PASSWORD:
+        required: false
       DOCKERHUB_USERNAME:
         required: false
       DOCKERHUB_TOKEN:
@@ -266,6 +275,22 @@ jobs:
           chmod 600 "$DOCKER_CFG_DIR/config.json"
           echo "DOCKER_CFG_DIR=$DOCKER_CFG_DIR" >> "$GITHUB_ENV"
 
+      # Harbor 只有內網連得到，要用 ARC runner
+      - name: Configure Docker Auth (Harbor)
+        if: inputs.registry == 'harbor' || inputs.push_harbor
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          test -n "$HARBOR_USERNAME" && test -n "$HARBOR_PASSWORD" || { echo "::error::HARBOR_USERNAME / HARBOR_PASSWORD not set"; exit 1; }
+          DOCKER_CFG_DIR="${RUNNER_TEMP}/.docker"
+          mkdir -p "$DOCKER_CFG_DIR"; chmod 700 "$DOCKER_CFG_DIR"
+          [ "${{ inputs.registry }}" != harbor ] || echo '{"auths":{}}' > "$DOCKER_CFG_DIR/config.json"
+          AUTH=$(printf '%s:%s' "$HARBOR_USERNAME" "$HARBOR_PASSWORD" | base64 -w 0)
+          jq --arg a "$AUTH" '.auths["harbor.typus.studio"] = {auth: $a}' "$DOCKER_CFG_DIR/config.json" > "$RUNNER_TEMP/harbor-cfg.json"
+          mv "$RUNNER_TEMP/harbor-cfg.json" "$DOCKER_CFG_DIR/config.json"; chmod 600 "$DOCKER_CFG_DIR/config.json"
+          echo "DOCKER_CFG_DIR=$DOCKER_CFG_DIR" >> "$GITHUB_ENV"
+
       # --- 2️⃣.5 Inject private registry auth (Harbor, jFrog, Nexus, etc.) ---
       - name: Configure Private Registry Auth
         if: inputs.private_registry != ''
@@ -329,6 +354,8 @@ jobs:
         run: |
           if [ "${{ inputs.registry }}" == "ecr" ]; then
             echo "REGISTRY_URL=${{ inputs.ecr_registry }}" >> $GITHUB_ENV
+          elif [ "${{ inputs.registry }}" == "harbor" ]; then
+            echo "REGISTRY_URL=harbor.typus.studio" >> $GITHUB_ENV
           elif [ "${{ inputs.registry }}" == "ghcr" ]; then
             echo "REGISTRY_URL=ghcr.io" >> $GITHUB_ENV
           else
@@ -379,8 +406,12 @@ jobs:
             EXTRA_DEST="--destination ${{ inputs.extra_registry }}/${{ inputs.container_repository }}:${VERSION}"
           fi
 
+          if [ "${{ inputs.registry }}" = ecr ] && [ "${{ inputs.push_harbor }}" = true ]; then
+            EXTRA_DEST="--destination harbor.typus.studio/${{ inputs.container_repository }}:${VERSION}"
+          fi
+
           PUSH_ARGS="--destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION}"
-          if [ "${{ inputs.registry }}" = "ecr" ] && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}" != "true" ]; then
+          if { [ "${{ inputs.registry }}" = ecr ] || [ "${{ inputs.registry }}" = harbor ]; } && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}" != "true" ]; then
             PUSH_ARGS="--no-push --no-push-cache"
             EXTRA_DEST=""
             CACHE_ARGS=""
@@ -392,6 +423,12 @@ jobs:
             DOCKER_ARGS=(--config "$DOCKER_CFG_DIR")
             if [ "$KANIKO_EXECUTOR" = 'ghcr.registry.typus.studio/rhincodon-studio/kaniko-executor:v1.23.0-debug' ]; then
               KANIKO_EXECUTOR="${{ inputs.ecr_registry }}/images/kaniko-executor:v1.23.0-debug@sha256:9eb8f2aff512f360d2775c80de462bf9d49599f0749f745af8f5af5f480cb4b9"
+            fi
+          fi
+          if [ "${{ inputs.registry }}" = harbor ]; then
+            DOCKER_ARGS=(--config "$DOCKER_CFG_DIR")
+            if [ "$KANIKO_EXECUTOR" = 'ghcr.registry.typus.studio/rhincodon-studio/kaniko-executor:v1.23.0-debug' ]; then
+              KANIKO_EXECUTOR='harbor.typus.studio/images/kaniko-executor:v1.23.0-debug@sha256:9eb8f2aff512f360d2775c80de462bf9d49599f0749f745af8f5af5f480cb4b9'
             fi
           fi
           docker "${DOCKER_ARGS[@]}" run --network=host \
