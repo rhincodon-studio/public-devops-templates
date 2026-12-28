@@ -72,6 +72,16 @@ on:
         description: 'k8s-deploy container image (e.g. ghcr.io/myorg/k8s-deploy:latest)'
         required: true
         type: string
+      aws_pull_role_arn:
+        description: 'OIDC role for pulling the ECR deployment image'
+        required: false
+        type: string
+        default: ''
+      aws_region:
+        description: 'AWS region for ECR authentication'
+        required: false
+        type: string
+        default: 'ap-east-2'
       kubeconfig_dir:
         description: 'Directory containing kubeconfig files on runner'
         required: false
@@ -124,6 +134,17 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.event.repository.default_branch }}
           fetch-depth: 0
+
+      - name: Authenticate to AWS ECR
+        if: inputs.aws_pull_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: ${{ inputs.aws_pull_role_arn }}
+
+      - name: Login to ECR
+        if: inputs.aws_pull_role_arn != ''
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Login to GHCR
         if: contains(inputs.k8s_deploy_image, 'ghcr.io')

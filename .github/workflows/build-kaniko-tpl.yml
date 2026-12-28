@@ -86,10 +86,30 @@ on:
         required: true
         type: string
       registry:
-        description: 'Target container registry: dockerhub or ghcr'
+        description: 'Target container registry: dockerhub, ghcr or ecr'
         required: false
         type: string
         default: 'dockerhub'
+      ecr_registry:
+        description: 'AWS ECR registry hostname when registry is ecr'
+        required: false
+        type: string
+        default: ''
+      aws_region:
+        description: 'AWS region of the private ECR registry'
+        required: false
+        type: string
+        default: ''
+      aws_publish_role_arn:
+        description: 'OIDC role for publishing from trusted branches and tags'
+        required: false
+        type: string
+        default: ''
+      aws_pull_role_arn:
+        description: 'Read-only OIDC role for ECR build dependencies on validation runs'
+        required: false
+        type: string
+        default: ''
       cache:
         description: 'Enable layer caching'
         required: false
@@ -213,6 +233,39 @@ jobs:
           echo '{"auths":{"ghcr.io":{"auth":"'"$(echo -n ${{ github.actor }}:${GHCR_PASS} | base64 | tr -d '\n')"'"}}}' > "${DOCKER_CFG_DIR}/config.json"
           echo "DOCKER_CFG_DIR=${DOCKER_CFG_DIR}" >> $GITHUB_ENV
 
+      - name: Validate ECR configuration
+        if: inputs.registry == 'ecr'
+        env:
+          REGISTRY: ${{ inputs.ecr_registry }}
+          REGION: ${{ inputs.aws_region }}
+          PUBLISH_ROLE: ${{ inputs.aws_publish_role_arn }}
+          PULL_ROLE: ${{ inputs.aws_pull_role_arn }}
+          REPOSITORY: ${{ inputs.container_repository }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+        run: |
+          test -n "$REGISTRY" && test -n "$REGION" && test -n "$REPOSITORY"
+          if [ "$PUBLISH" = true ]; then test -n "$PUBLISH_ROLE"; else test -n "$PULL_ROLE"; fi
+
+      - name: Authenticate to AWS ECR
+        if: inputs.registry == 'ecr'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && inputs.aws_publish_role_arn || inputs.aws_pull_role_arn }}
+
+      - name: Configure Docker Auth (ECR)
+        if: inputs.registry == 'ecr'
+        env:
+          REGISTRY: ${{ inputs.ecr_registry }}
+        run: |
+          DOCKER_CFG_DIR="${RUNNER_TEMP}/.docker"
+          mkdir -p "$DOCKER_CFG_DIR"
+          chmod 700 "$DOCKER_CFG_DIR"
+          AUTH=$(printf 'AWS:%s' "$(aws ecr get-login-password)" | base64 -w 0)
+          jq -n --arg registry "$REGISTRY" --arg auth "$AUTH" '{auths: {($registry): {auth: $auth}}}' > "$DOCKER_CFG_DIR/config.json"
+          chmod 600 "$DOCKER_CFG_DIR/config.json"
+          echo "DOCKER_CFG_DIR=$DOCKER_CFG_DIR" >> "$GITHUB_ENV"
+
       # --- 2️⃣.5 Inject private registry auth (Harbor, jFrog, Nexus, etc.) ---
       - name: Configure Private Registry Auth
         if: inputs.private_registry != ''
@@ -274,7 +327,9 @@ jobs:
       - name: Set Registry URL
         id: registry
         run: |
-          if [ "${{ inputs.registry }}" == "ghcr" ]; then
+          if [ "${{ inputs.registry }}" == "ecr" ]; then
+            echo "REGISTRY_URL=${{ inputs.ecr_registry }}" >> $GITHUB_ENV
+          elif [ "${{ inputs.registry }}" == "ghcr" ]; then
             echo "REGISTRY_URL=ghcr.io" >> $GITHUB_ENV
           else
             echo "REGISTRY_URL=docker.io" >> $GITHUB_ENV
@@ -320,17 +375,32 @@ jobs:
 
           # extra_registry：同一顆 image 再推一份到叢集內 registry，節點經 mirror 拉時不必連外（ghcr 的 CDN 連線會被 reset）
           EXTRA_DEST=""
-          if [ -n "${{ inputs.extra_registry }}" ]; then
+          if [ "${{ inputs.registry }}" != "ecr" ] && [ -n "${{ inputs.extra_registry }}" ]; then
             EXTRA_DEST="--destination ${{ inputs.extra_registry }}/${{ inputs.container_repository }}:${VERSION}"
           fi
 
-          docker run --network=host \
+          PUSH_ARGS="--destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION}"
+          if [ "${{ inputs.registry }}" = "ecr" ] && [ "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}" != "true" ]; then
+            PUSH_ARGS="--no-push --no-push-cache"
+            EXTRA_DEST=""
+            CACHE_ARGS=""
+          fi
+
+          KANIKO_EXECUTOR="${{ inputs.kaniko_image }}"
+          DOCKER_ARGS=()
+          if [ "${{ inputs.registry }}" = ecr ]; then
+            DOCKER_ARGS=(--config "$DOCKER_CFG_DIR")
+            if [ "$KANIKO_EXECUTOR" = 'ghcr.registry.typus.studio/rhincodon-studio/kaniko-executor:v1.23.0-debug' ]; then
+              KANIKO_EXECUTOR="${{ inputs.ecr_registry }}/images/kaniko-executor:v1.23.0-debug@sha256:9eb8f2aff512f360d2775c80de462bf9d49599f0749f745af8f5af5f480cb4b9"
+            fi
+          fi
+          docker "${DOCKER_ARGS[@]}" run --network=host \
             -v $(pwd)/${{ inputs.working_directory }}:/workspace \
             -v ${DOCKER_CFG_DIR}:/kaniko/.docker:ro \
-            ${{ inputs.kaniko_image }} \
+            "$KANIKO_EXECUTOR" \
             --context /workspace \
             --dockerfile /workspace/${{ inputs.dockerfile_path }} \
-            --destination ${REGISTRY_URL}/${{ inputs.container_repository }}:${VERSION} \
+            ${PUSH_ARGS} \
             ${EXTRA_DEST} \
             --build-arg BUILD_COMMIT_SHA=${GITHUB_SHA::8} \
             ${BUILD_ARGS} \
